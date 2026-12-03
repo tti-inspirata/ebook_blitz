@@ -1,6 +1,7 @@
-use anyrender::PaintScene;
+use anyrender::{AntiAliasing, PaintScene};
 use blitz_dom::{BaseDocument, NodeId};
 use kurbo::{Affine, Rect, Vec2};
+use style::computed_values::position::T as Position;
 
 use crate::color::Color;
 
@@ -28,6 +29,7 @@ pub(crate) fn render_debug_overlay(
                 fill_color,
                 None,
                 &rect,
+                AntiAliasing::Enabled,
             );
         }
         return;
@@ -62,9 +64,9 @@ pub(crate) fn render_debug_overlay(
     // with it (nor with the viewport).
     let mut fixed_to_viewport = false;
     while let Some(parent_id) = node.containing_block() {
-        let child_is_fixed = node.taffy_position() == taffy::Position::Fixed;
+        let child_is_fixed = node.position() == Position::Fixed;
         node = &dom.as_ref().tree()[parent_id];
-        fixed_to_viewport = child_is_fixed && node.containing_block().is_none();
+        fixed_to_viewport = child_is_fixed && node.is_root_element();
         let taffy::Point { x, y } = node.final_layout().location;
         abs_x += x;
         abs_y += y;
@@ -93,7 +95,14 @@ pub(crate) fn render_debug_overlay(
     let transform = Affine::translate(base_translation + Vec2::new(scaled_pb.left, scaled_pb.top));
     let rect = Rect::new(0.0, 0.0, content_width, content_height);
     let fill_color = Color::from_rgba8(66, 144, 245, 128); // blue
-    scene.fill(peniko::Fill::NonZero, transform, fill_color, None, &rect);
+    scene.fill(
+        peniko::Fill::NonZero,
+        transform,
+        fill_color,
+        None,
+        &rect,
+        AntiAliasing::Enabled,
+    );
 
     let padding_color = Color::from_rgba8(81, 144, 66, 128); // green
     draw_cutout_rect(
@@ -143,6 +152,7 @@ fn draw_cutout_rect(
             color,
             None,
             &Rect::new(0.0, 0.0, width, height),
+            AntiAliasing::Enabled,
         );
     };
 

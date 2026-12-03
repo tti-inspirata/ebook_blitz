@@ -1,16 +1,16 @@
 use blitz_traits::node_id::NodeId;
 use std::collections::VecDeque;
+use stylo_taffy::CopyStyleGetters;
 
 use web_time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use blitz_traits::{
     events::{
-        BlitzInputEvent, BlitzPointerEvent, BlitzPointerId, BlitzWheelDelta, BlitzWheelEvent,
-        DomEvent, DomEventData, MouseEventButton, MouseEventButtons,
+        BlitzInputEvent, BlitzPointerEvent, DomEventData, MouseEventButton, MouseEventButtons,
+        PointerKind,
     },
     navigation::NavigationOptions,
 };
-use keyboard_types::Modifiers;
 use markup5ever::local_name;
 use style::values::computed::{Overflow, TouchAction, UserSelect};
 use style_dom::ElementState;
@@ -21,8 +21,6 @@ use crate::{
     node::{ScrollbarRef, SpecialElementData},
     scrolling::{FlingState, ScrollAnimationState},
 };
-
-use super::focus::generate_focus_events;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct PanState {
@@ -187,9 +185,9 @@ fn touch_action_pan_axes(doc: &BaseDocument, node_id: NodeId) -> (bool, bool) {
             }
 
             let scrolls_x = matches!(style.clone_overflow_x(), Overflow::Scroll | Overflow::Auto)
-                && node.final_layout().scroll_width() > 0.0;
+                && node.scroll_width() > node.client_width();
             let scrolls_y = matches!(style.clone_overflow_y(), Overflow::Scroll | Overflow::Auto)
-                && node.final_layout().scroll_height() > 0.0;
+                && node.scroll_height() > node.client_height();
             done_x |= scrolls_x;
             done_y |= scrolls_y;
 
@@ -203,25 +201,28 @@ fn touch_action_pan_axes(doc: &BaseDocument, node_id: NodeId) -> (bool, bool) {
     (allow_x, allow_y)
 }
 
-pub(crate) fn handle_pointermove<F: FnMut(DomEvent)>(
+pub(crate) fn handle_pointermove(
     doc: &mut BaseDocument,
     target: NodeId,
     event: &BlitzPointerEvent,
-    mut dispatch_event: F,
 ) -> bool {
     let x = event.page_x();
     let y = event.page_y();
     let buttons = event.buttons;
 
-    let mut changed = doc.set_hover_to(x, y);
+    let mut changed = doc.set_pointer_hover_to(event.id, x, y);
 
-    // Check if we've moved enough to be considered a selection drag (2px threshold)
-    if buttons != MouseEventButtons::None && doc.drag_mode == DragMode::None {
+    // Check if we've moved enough to be considered a selection drag (2px threshold).
+    // A captured pointer is being dragged by the application, so it doesn't select text.
+    if buttons != MouseEventButtons::None
+        && doc.drag_mode == DragMode::None
+        && doc.pointer_capture_target(event.id).is_none()
+    {
         let dx = x - doc.mousedown_position.x;
         let dy = y - doc.mousedown_position.y;
         if dx.abs() > 2.0 || dy.abs() > 2.0 {
-            match event.id {
-                BlitzPointerId::Mouse | BlitzPointerId::Pen => {
+            match event.id.kind() {
+                PointerKind::Mouse | PointerKind::Pen => {
                     if let Some(mousedown_node_id) = doc.mousedown_node_id {
                         let node = &doc.nodes[mousedown_node_id];
                         if let Some(style) = node.primary_styles() {
@@ -244,7 +245,7 @@ pub(crate) fn handle_pointermove<F: FnMut(DomEvent)>(
                         }
                     }
                 }
-                BlitzPointerId::Finger(_) => {
+                PointerKind::Finger => {
                     let (allow_x, allow_y) = touch_action_pan_axes(doc, target);
                     // If `touch-action` forbids panning on both axes (e.g. `touch-action: none`)
                     // there is nothing to scroll, so don't enter the panning drag mode.
@@ -272,7 +273,7 @@ pub(crate) fn handle_pointermove<F: FnMut(DomEvent)>(
         let target = state.target;
         let (dx, dy) = state.update(time_ms, event.screen_x(), event.screen_y());
 
-        let has_changed = doc.scroll_chain_by(Some(target), dx, dy, &mut dispatch_event);
+        let has_changed = doc.scroll_chain_by(Some(target), dx, dy);
         return has_changed;
     }
 
@@ -292,7 +293,7 @@ pub(crate) fn handle_pointermove<F: FnMut(DomEvent)>(
             AbsoluteAxis::Horizontal => (-delta_px * ratio, 0.0),
             AbsoluteAxis::Vertical => (0.0, -delta_px * ratio),
         };
-        let has_changed = doc.scroll_chain_by(Some(node_id), dx, dy, &mut dispatch_event);
+        let has_changed = doc.scroll_chain_by(Some(node_id), dx, dy);
         return has_changed;
     }
 
@@ -301,10 +302,7 @@ pub(crate) fn handle_pointermove<F: FnMut(DomEvent)>(
     };
 
     if changed {
-        dispatch_event(DomEvent::new(
-            hit.node_id,
-            DomEventData::MouseEnter(event.clone()),
-        ));
+        doc.queue_ua_event(hit.node_id, DomEventData::MouseEnter(event.clone()));
     }
 
     // `target` is the event's canonicalized target (never a layout-generated
@@ -380,15 +378,10 @@ pub(crate) fn handle_pointermove<F: FnMut(DomEvent)>(
     changed
 }
 
-pub(crate) fn handle_pointerdown(
-    doc: &mut BaseDocument,
-    _target: NodeId,
-    x: f32,
-    y: f32,
-    button: MouseEventButton,
-    mods: Modifiers,
-    dispatch_event: &mut dyn FnMut(DomEvent),
-) {
+/// Record that the pointer has pressed, for counting clicks and detecting drags, and stop
+/// a scroll that is under way. Runs for every `pointerdown`, including one whose default
+/// action was prevented.
+pub(crate) fn record_pointerdown(doc: &mut BaseDocument, x: f32, y: f32) {
     // Compute click count using the previous mousedown position (before updating)
     // This handles both double-click detection and text input word/line selection
     // TODO: For text inputs, only increment click count if click maps to the same/similar caret position
@@ -409,10 +402,26 @@ pub(crate) fn handle_pointerdown(
     doc.mousedown_position = taffy::Point { x, y };
     doc.drag_mode = DragMode::None;
     doc.scroll_animation = ScrollAnimationState::None;
+}
+
+/// The default action of a `pointerdown`, which [`record_pointerdown`] has recorded.
+pub(crate) fn handle_pointerdown(
+    doc: &mut BaseDocument,
+    target: NodeId,
+    event: &BlitzPointerEvent,
+) {
+    let (x, y) = (event.page_x(), event.page_y());
+    let (button, mods) = (event.button, event.mods);
+
+    // A finger only moves focus once it is lifted without panning (see `handle_pointerup`)
+    let moves_focus = button == MouseEventButton::Main && !event.is_finger();
 
     let Some(hit) = doc.hit(x, y) else {
         // Clear text selection when clicking outside any element
         doc.clear_text_selection();
+        if moves_focus {
+            doc.clear_focus();
+        }
         return;
     };
 
@@ -505,6 +514,10 @@ pub(crate) fn handle_pointerdown(
             } else {
                 doc.clear_text_selection();
             }
+
+            if moves_focus {
+                doc.focus_nearest_focussable_ancestor(target);
+            }
         }
         ClickTarget::TextInput {
             content_box_offset,
@@ -541,22 +554,19 @@ pub(crate) fn handle_pointerdown(
                 drop(font_ctx);
             }
 
-            generate_focus_events(
-                doc,
-                &mut |doc| {
-                    doc.set_focus_to(hit.node_id);
-                },
-                dispatch_event,
-            );
+            doc.set_focus_to(hit.node_id);
         }
     }
 }
 
-pub(crate) fn handle_pointerup<F: FnMut(DomEvent)>(
+/// Runs for every `pointerup`, including one whose default action was prevented: the drag
+/// under way still ends and the click is still dispatched, as neither is `pointerup`'s
+/// default action.
+pub(crate) fn handle_pointerup(
     doc: &mut BaseDocument,
     target: NodeId,
     event: &BlitzPointerEvent,
-    mut dispatch_event: F,
+    default_prevented: bool,
 ) {
     if doc.devtools().highlight_hover {
         let mut node = doc.get_node(target).unwrap();
@@ -575,8 +585,9 @@ pub(crate) fn handle_pointerup<F: FnMut(DomEvent)>(
     let drag_mode = doc.drag_mode.take();
 
     // Don't dispatch click if we were doing a text selection drag or panning
-    // the document with a touch
-    let do_click = drag_mode == DragMode::None;
+    // the document with a touch. Nor for a prevented touch or pen: that may be a
+    // prevented `touchend`, which does suppress the click.
+    let do_click = drag_mode == DragMode::None && (!default_prevented || event.is_mouse());
 
     // Repaint so a dragged scrollbar thumb drops its active styling, and
     // restart its fade-out delay now that the drag no longer holds it shown
@@ -590,7 +601,9 @@ pub(crate) fn handle_pointerup<F: FnMut(DomEvent)>(
         .unwrap()
         .as_millis() as u64;
 
-    if let DragMode::Panning(state) = &drag_mode {
+    if let DragMode::Panning(state) = &drag_mode
+        && !default_prevented
+    {
         if let Some(fling) = state.generate_fling(time_ms) {
             doc.scroll_animation = ScrollAnimationState::Fling(fling);
             doc.shell_provider.request_redraw();
@@ -599,28 +612,23 @@ pub(crate) fn handle_pointerup<F: FnMut(DomEvent)>(
 
     // Dispatch a click event
     if do_click && event.button == MouseEventButton::Main {
-        dispatch_event(DomEvent::new(target, DomEventData::Click(event.clone())));
+        if event.is_finger() {
+            doc.focus_nearest_focussable_ancestor(target);
+        }
+        doc.queue_ua_event(target, DomEventData::Click(event.clone()));
     }
 
     // Dispatch a context menu event
     if do_click && event.button == MouseEventButton::Secondary {
-        dispatch_event(DomEvent::new(
-            target,
-            DomEventData::ContextMenu(event.clone()),
-        ));
+        doc.queue_ua_event(target, DomEventData::ContextMenu(event.clone()));
     }
 }
 
-pub(crate) fn handle_click(
-    doc: &mut BaseDocument,
-    target: NodeId,
-    event: &BlitzPointerEvent,
-    dispatch_event: &mut dyn FnMut(DomEvent),
-) {
+pub(crate) fn handle_click(doc: &mut BaseDocument, target: NodeId, event: &BlitzPointerEvent) {
     let double_click_event = event.clone();
 
     let mut maybe_node_id = Some(target);
-    let matched = 'matched: {
+    'matched: {
         while let Some(node_id) = maybe_node_id {
             let maybe_element = {
                 let node = &mut doc.nodes[node_id];
@@ -634,11 +642,11 @@ pub(crate) fn handle_click(
 
             let disabled = el.attr(local_name!("disabled")).is_some();
             if disabled {
-                break 'matched true;
+                break 'matched;
             }
 
             if let SpecialElementData::TextInput(_) = el.special_data {
-                break 'matched true;
+                break 'matched;
             }
 
             match el.name.local {
@@ -651,18 +659,9 @@ pub(crate) fn handle_click(
                         node.mark_ancestors_dirty();
                     });
                     let value = is_checked.to_string();
-                    dispatch_event(DomEvent::new(
-                        node_id,
-                        DomEventData::Input(BlitzInputEvent { value }),
-                    ));
-                    generate_focus_events(
-                        doc,
-                        &mut |doc| {
-                            doc.set_focus_to(node_id);
-                        },
-                        dispatch_event,
-                    );
-                    break 'matched true;
+                    doc.queue_ua_event(node_id, DomEventData::Input(BlitzInputEvent { value }));
+                    doc.set_focus_to(node_id);
+                    break 'matched;
                 }
                 local_name!("input") if el.attr(local_name!("type")) == Some("radio") => {
                     if let Some(radio_set) = el.attr(local_name!("name")).map(str::to_string) {
@@ -678,20 +677,11 @@ pub(crate) fn handle_click(
 
                     // TODO: make input event conditional on value actually changing
                     let value = String::from("true");
-                    dispatch_event(DomEvent::new(
-                        node_id,
-                        DomEventData::Input(BlitzInputEvent { value }),
-                    ));
+                    doc.queue_ua_event(node_id, DomEventData::Input(BlitzInputEvent { value }));
 
-                    generate_focus_events(
-                        doc,
-                        &mut |doc| {
-                            doc.set_focus_to(node_id);
-                        },
-                        dispatch_event,
-                    );
+                    doc.set_focus_to(node_id);
 
-                    break 'matched true;
+                    break 'matched;
                 }
                 // Activating the first <summary> of a <details> element toggles
                 // the details' `open` attribute (expand/collapse).
@@ -709,14 +699,8 @@ pub(crate) fn handle_click(
 
                         if is_first_summary {
                             doc.toggle_details_open(parent_id);
-                            generate_focus_events(
-                                doc,
-                                &mut |doc| {
-                                    doc.set_focus_to(node_id);
-                                },
-                                dispatch_event,
-                            );
-                            break 'matched true;
+                            doc.set_focus_to(node_id);
+                            break 'matched;
                         }
                     }
                 }
@@ -727,9 +711,15 @@ pub(crate) fn handle_click(
                     {
                         // Apply default click event action for target node
                         let target_node = doc.get_node_mut(target_node_id).unwrap();
+                        let disabled = target_node
+                            .element_data()
+                            .is_some_and(|el| el.has_attr(local_name!("disabled")));
                         let syn_event = target_node.synthetic_click_event_data(event.mods);
-                        handle_click(doc, target_node_id, &syn_event, dispatch_event);
-                        break 'matched true;
+                        handle_click(doc, target_node_id, &syn_event);
+                        if !disabled {
+                            doc.set_focus_to(target_node_id);
+                        }
+                        break 'matched;
                     }
                 }
                 local_name!("a") => {
@@ -752,7 +742,7 @@ pub(crate) fn handle_click(
                             #[cfg(feature = "tracing")]
                             tracing::warn!("{href} is not parseable as a url. : {:?}", *doc.url);
                         }
-                        break 'matched true;
+                        break 'matched;
                     } else {
                         #[cfg(feature = "tracing")]
                         tracing::info!("Clicked link without href: {:?}", el.attrs());
@@ -806,44 +796,11 @@ pub(crate) fn handle_click(
             // No match. Recurse up to parent.
             maybe_node_id = doc.nodes[node_id].parent;
         }
-
-        // Didn't match anything
-        false
-    };
-
-    // If nothing is matched then clear focus
-    if !matched {
-        generate_focus_events(doc, &mut |doc| doc.clear_focus(), dispatch_event);
     }
 
     // Dispatch double-click event if this is the second click in quick succession
     // (click_count was already computed in handle_mousedown)
     if doc.click_count == 2 {
-        dispatch_event(DomEvent::new(
-            target,
-            DomEventData::DoubleClick(double_click_event),
-        ));
-    }
-}
-
-pub(crate) fn handle_wheel<F: FnMut(DomEvent)>(
-    doc: &mut BaseDocument,
-    _: NodeId,
-    event: BlitzWheelEvent,
-    mut dispatch_event: F,
-) {
-    let (scroll_x, scroll_y) = match event.delta {
-        BlitzWheelDelta::Lines(x, y) => (x * 20.0, y * 20.0),
-        BlitzWheelDelta::Pixels(x, y) => (x, y),
-    };
-
-    let has_changed = doc.scroll_chain_by(
-        doc.get_hover_node_id(),
-        scroll_x,
-        scroll_y,
-        &mut dispatch_event,
-    );
-    if has_changed {
-        doc.shell_provider.request_redraw();
+        doc.queue_ua_event(target, DomEventData::DoubleClick(double_click_event));
     }
 }

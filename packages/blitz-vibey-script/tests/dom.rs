@@ -2,6 +2,7 @@
 
 use blitz_dom::{Document, DocumentConfig};
 use blitz_traits::events::DomEvent;
+use blitz_traits::events::EventDispatchSource;
 use blitz_vibey_script::ScriptDocument;
 use keyboard_types::Modifiers;
 
@@ -185,6 +186,7 @@ fn click_event_listeners() {
                 .get_node(btn_id)
                 .unwrap()
                 .synthetic_click_event(Modifiers::empty()),
+            EventDispatchSource::UserAgent,
         )
     };
     doc.dispatch_dom_event(click_event.clone());
@@ -232,6 +234,7 @@ fn click_events_bubble_and_stop_propagation() {
                 .get_node(btn_id)
                 .unwrap()
                 .synthetic_click_event(Modifiers::empty()),
+            EventDispatchSource::UserAgent,
         )
     };
     doc.dispatch_dom_event(click_event);
@@ -353,6 +356,7 @@ fn checkbox_click_fires_input_and_change_events() {
                 .get_node(check_id)
                 .unwrap()
                 .synthetic_click_event(Modifiers::empty()),
+            EventDispatchSource::UserAgent,
         )
     };
     doc.dispatch_dom_event(click_event);
@@ -404,6 +408,7 @@ fn on_event_idl_properties_are_dispatched() {
                 .get_node(btn_id)
                 .unwrap()
                 .synthetic_click_event(Modifiers::empty()),
+            EventDispatchSource::UserAgent,
         )
     };
     doc.dispatch_dom_event(click_event);
@@ -452,6 +457,40 @@ fn style_bindings() {
     assert_eq!(text_of_selector(&doc, "#out"), "color: red;|blue");
 }
 
+#[test]
+fn style_property_accessors() {
+    let doc = doc_from_html(
+        r#"
+        <html><body><div id="box"></div><div id="out"></div><script>
+            const style = document.getElementById("box").style;
+            const parts = [];
+            for (const declaration of [style, getComputedStyle(document.body)]) {
+                const proto = Object.getPrototypeOf(declaration);
+                for (const name of ["margin-block-start", "marginBlockStart", "margin",
+                                    "-webkit-transform", "webkitTransform", "WebkitTransform", "cssFloat"]) {
+                    const descriptor = Reflect.getOwnPropertyDescriptor(proto, name);
+                    parts.push(!!descriptor && typeof descriptor.get === "function" &&
+                        typeof descriptor.set === "function" && descriptor.enumerable &&
+                        descriptor.configurable && Reflect.ownKeys(proto).includes(name));
+                }
+                parts.push(!Object.hasOwn(proto, "not-a-css-property"));
+            }
+            parts.push(style.marginBlockStart === "");
+            style.marginBlockStart = "12px";
+            parts.push(style["margin-block-start"] === "12px");
+            style.marginBlockStart = "invalid";
+            parts.push(style.marginBlockStart === "12px");
+            style.marginBlockStart = null;
+            parts.push(style.marginBlockStart === "");
+            const computed = getComputedStyle(document.body);
+            parts.push(Array.from(computed).includes("margin-block-start"));
+            document.getElementById("out").textContent = parts.every(Boolean);
+        </script></body></html>
+        "#,
+    );
+    assert_eq!(text_of_selector(&doc, "#out"), "true");
+}
+
 // Dispatched events expose `getModifierState`, callable from listeners
 // (React's synthetic events call it on the native event).
 #[test]
@@ -481,6 +520,7 @@ fn event_get_modifier_state() {
                 .get_node(btn_id)
                 .unwrap()
                 .synthetic_click_event(Modifiers::SHIFT),
+            EventDispatchSource::UserAgent,
         )
     };
     doc.dispatch_dom_event(click_event);
@@ -696,7 +736,7 @@ fn cssom_font_face_and_keyframes() {
     );
     assert_eq!(
         text_of_selector(&doc, "#out"),
-        "CSSFontFaceRule|5|\"Foo\"|true|\"Foo\"\
+        "CSSFontFaceRule|5|Foo|true|Foo\
          |CSSKeyframesRule|spin|2|0%|1\
          |3|50% { opacity: 0.5; }|2|100%"
     );
@@ -820,5 +860,129 @@ fn computed_style_used_values() {
         text_of_selector(&doc, "#out"),
         "20px|10px|10px|20px|20px 10px|20px|10px 38px|38px|100px|50px|10px|-10px|\
          10px -10px -10px 10px|62px 47px|31px 70.5px|10%|11px 12px"
+    );
+}
+
+/// Write `files` into a fresh temporary directory, returning its path
+fn temp_dir_with_files(name: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
+    let dir =
+        std::env::temp_dir().join(format!("blitz-vibey-script-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (file, contents) in files {
+        std::fs::write(dir.join(file), contents).unwrap();
+    }
+    dir
+}
+
+const FILE_LOAD_TEST_HTML: &str = r#"
+    <html><body>
+        <div id="classic"></div>
+        <div id="module"></div>
+        <div id="fetch"></div>
+        <script src="FILE_DIR/classic.js"></script>
+        <script type="module">
+            import { value } from "FILE_DIR/module.js";
+            document.getElementById("module").textContent = value;
+        </script>
+        <script>
+            fetch("FILE_DIR/data.txt").then(
+                (r) => r.text().then((text) => {
+                    document.getElementById("fetch").textContent = text;
+                }),
+                (e) => {
+                    document.getElementById("fetch").textContent =
+                        "rejected " + (e instanceof TypeError);
+                },
+            );
+        </script>
+    </body></html>
+"#;
+
+const FILE_LOAD_TEST_FILES: &[(&str, &str)] = &[
+    (
+        "classic.js",
+        r#"document.getElementById("classic").textContent = "classic";"#,
+    ),
+    ("module.js", r#"export const value = "module";"#),
+    ("data.txt", "secret"),
+];
+
+#[test]
+fn remote_document_cannot_load_file_urls() {
+    let dir = temp_dir_with_files("remote", FILE_LOAD_TEST_FILES);
+    let dir_url = url::Url::from_directory_path(&dir).unwrap();
+    let html = FILE_LOAD_TEST_HTML.replace("FILE_DIR/", dir_url.as_str());
+
+    let mut doc = ScriptDocument::from_html(
+        &html,
+        DocumentConfig {
+            base_url: Some("https://example.test/page.html".to_string()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(doc.external_script_urls(), Vec::<url::Url>::new());
+    doc.execute_scripts();
+    let errors = doc.take_js_errors();
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    assert!(errors[0].contains("classic.js"), "{errors:?}");
+    assert!(errors[1].contains("module.js"), "{errors:?}");
+    assert_eq!(text_of_selector(&doc, "#classic"), "");
+    assert_eq!(text_of_selector(&doc, "#module"), "");
+    assert_eq!(text_of_selector(&doc, "#fetch"), "rejected true");
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn file_document_can_load_sibling_file_urls() {
+    let dir = temp_dir_with_files("local", FILE_LOAD_TEST_FILES);
+    let dir_url = url::Url::from_directory_path(&dir).unwrap();
+    let html = FILE_LOAD_TEST_HTML.replace("FILE_DIR/", "");
+
+    let mut doc = ScriptDocument::from_html(
+        &html,
+        DocumentConfig {
+            base_url: Some(dir_url.join("page.html").unwrap().to_string()),
+            ..Default::default()
+        },
+    );
+    doc.execute_scripts();
+    assert_eq!(doc.take_js_errors(), Vec::<String>::new());
+    assert_eq!(text_of_selector(&doc, "#classic"), "classic");
+    assert_eq!(text_of_selector(&doc, "#module"), "module");
+    assert_eq!(text_of_selector(&doc, "#fetch"), "secret");
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn class_list_replace() {
+    let doc = doc_from_html(
+        r#"
+        <html><body>
+            <div id="el" class="a b c"></div>
+            <div id="out"></div>
+            <script>
+                const el = document.getElementById("el");
+                const r1 = el.classList.replace("b", "x");
+                const c1 = el.className;
+                const r2 = el.classList.replace("missing", "y");
+                const c2 = el.className;
+                // Replacing when newToken is already present collapses at the earlier position.
+                const r3 = el.classList.replace("c", "a");
+                const c3 = el.className;
+                el.className = "a b c";
+                const r4 = el.classList.replace("a", "c");
+                const c4 = el.className;
+                document.getElementById("out").textContent = [
+                    r1, c1, r2, c2, r3, c3, r4, c4,
+                ].join("|");
+            </script>
+        </body></html>
+        "#,
+    );
+    assert_eq!(
+        text_of_selector(&doc, "#out"),
+        "true|a x c|false|a x c|true|a x|true|c b"
     );
 }
