@@ -801,7 +801,7 @@ li {
 /* leafs */
 
 /* <hr> color and size attributes are presentational hints, mapped in
- * stylo/presentational_hints.rs; color and noshade also make the border
+ * the stylo presentational_hints module; color and noshade also make the border
  * solid, below.
  * https://html.spec.whatwg.org/#the-hr-element-2
  */
