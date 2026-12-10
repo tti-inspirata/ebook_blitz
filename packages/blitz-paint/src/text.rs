@@ -19,25 +19,39 @@ use crate::text_decorations::{
 };
 use crate::{FONT_EMBOLDEN_ENABLED, SELECTION_COLOR};
 
-/// Outline expansion applied per em when synthesising a bold face, matching the
-/// ~0.02 em stem growth browsers use for faux bold.
-const FAUX_BOLD_RATIO: f64 = 0.02;
-
-/// Faux-bold outline expansion for a run drawn with `font_size` (user units) under
-/// `full_transform` (run transform × glyph transform).
+/// Faux bold the way Chromium draws it (Skia `SkScalerContextRec::useStrokeForFakeBold`,
+/// used by its CoreText, DirectWrite, FreeType and Fontations backends): the glyph is filled
+/// and also stroked ("stroke and fill") with a miter-joined stroke whose width is the text size
+/// times a factor interpolated from 1/24 at 9px down to 1/32 at 36px
+/// (`kStdFakeBoldInterp{Keys,Values}` in Skia's `SkTextFormatParams.h`).
 ///
-/// For hinted runs whose transform is a positive uniform scale without vertical
-/// skew, glifo absorbs that scale into the font size and expands the outline in the
-/// absorbed (device) space, so the amount must be scaled too. Otherwise a text box
-/// laid out at 20× size and shrunk by `transform: scale(0.05)` (InDesign FXL
-/// exports) gets a 20× too thick stroke and its glyphs smear into blobs.
-fn faux_bold_amount(font_size: f64, full_transform: Affine, hint: bool) -> f64 {
-    // Mirrors glifo's `is_positive_uniform_scale_without_vertical_skew` (same tolerance).
-    const NEARLY_ZERO: f64 = 1.0 / 4096.0;
-    let [a, b, _, d, _, _] = full_transform.as_coeffs();
-    let absorbed =
-        hint && (a - d).abs() <= NEARLY_ZERO && a > 0.0 && d > 0.0 && b.abs() <= NEARLY_ZERO;
-    FAUX_BOLD_RATIO * font_size * if absorbed { d } else { 1.0 }
+/// Growing the outline with `kurbo::expand_path` instead throws the offset of some hooked
+/// strokes hundreds of units off the glyph (linebender/kurbo#624), which drew long hairlines
+/// out of bold Source Han Serif text (#247, #550). The stroker has no such failure.
+const FAKE_BOLD_INTERP: [(f64, f64); 2] = [(9.0, 1.0 / 24.0), (36.0, 1.0 / 32.0)];
+
+/// Skia's default `SkPaint` miter limit, which the fake-bold stroke inherits.
+const FAKE_BOLD_MITER_LIMIT: f64 = 4.0;
+
+/// Width, in the run's user units, of the stroke that synthesises a bold face for a run of
+/// `font_size` drawn under `transform`.
+///
+/// Chromium keys the factor on the text size in device pixels (with zoom-for-DSF the device
+/// scale is already part of the font size), so the key here is the device ppem. The width
+/// itself stays in user units: glifo scales stroke widths along with any transform it absorbs
+/// into the font size (`GlyphRun::stroke_adjustment`), so a 260px heading shrunk by
+/// `transform: scale(0.05)` (InDesign FXL exports, #342) gets a stroke 0.05× as wide on screen.
+fn fake_bold_stroke_width(font_size: f64, transform: Affine) -> f64 {
+    let device_ppem = font_size * transform.determinant().abs().sqrt();
+    let [(k0, v0), (k1, v1)] = FAKE_BOLD_INTERP;
+    let ratio = if !(device_ppem > k0) {
+        v0
+    } else if device_ppem >= k1 {
+        v1
+    } else {
+        v0 + (v1 - v0) * (device_ppem - k0) / (k1 - k0)
+    };
+    font_size * ratio
 }
 
 /// One fragment of a non-atomic inline element: the part of it that falls on a
@@ -574,7 +588,7 @@ pub(crate) fn draw_glyph_run(
         .skew()
         .map(|angle| Affine::skew(-angle.to_radians().tan() as f64, 0.0));
 
-    let mut embolden = if FONT_EMBOLDEN_ENABLED {
+    let embolden = if FONT_EMBOLDEN_ENABLED {
         font_embolden(font_size as f64, color, transform)
     } else {
         kurbo::Vec2::default()
@@ -583,31 +597,109 @@ pub(crate) fn draw_glyph_run(
     // requested weight, `fontique` asks for synthetic emboldening. CJK
     // families are usually shipped as a single weight, so without this
     // `<b>`/`font-weight: bold` renders identical to body text.
-    if run.synthesis().embolden() {
-        let full_transform = transform * glyph_xform.unwrap_or(Affine::IDENTITY);
-        let amount = faux_bold_amount(font_size as f64, full_transform, !FONT_EMBOLDEN_ENABLED);
-        embolden += kurbo::Vec2::new(amount, amount);
+    if !run.synthesis().embolden() {
+        draw_glyphs_styled(
+            scene,
+            glyph_run,
+            color,
+            transform,
+            glyph_xform,
+            embolden,
+            None,
+        );
+        return;
     }
 
-    let normalized_coords: &[i16] = bytemuck::cast_slice(run.normalized_coords());
-    scene.draw_glyphs(
-        run.font(),
-        font_size,
-        !FONT_EMBOLDEN_ENABLED,
-        normalized_coords,
-        embolden,
-        Fill::NonZero,
-        &anyrender::Paint::from(color),
-        1.0,
+    let stroke = kurbo::Stroke::new(fake_bold_stroke_width(font_size as f64, transform))
+        .with_join(kurbo::Join::Miter)
+        .with_miter_limit(FAKE_BOLD_MITER_LIMIT)
+        .with_caps(kurbo::Cap::Butt);
+    // Skia strokes and fills as one path, so translucent text is not darker where the stroke
+    // overlaps the fill. Drawing them separately needs a group: paint both opaque into a layer
+    // and composite that with the text alpha.
+    let alpha = color.components[3];
+    let grouped = alpha < 1.0;
+    let opaque = if grouped {
+        color.with_alpha(1.0)
+    } else {
+        color
+    };
+    if grouped {
+        // The glyphs (with italic skew and the stroke) stay well inside one em of the run box.
+        let clip = glyph_run_rect(glyph_run).inflate(font_size as f64, font_size as f64);
+        scene.push_layer(
+            Fill::NonZero,
+            peniko::Mix::Normal,
+            alpha,
+            transform,
+            &clip,
+            None,
+            None,
+        );
+    }
+    draw_glyphs_styled(
+        scene,
+        glyph_run,
+        opaque,
         transform,
         glyph_xform,
-        glyph_run.positioned_glyphs().map(|glyph| anyrender::Glyph {
-            id: glyph.id as _,
-            x: glyph.x,
-            y: glyph.y,
-        }),
-        AntiAliasing::Enabled,
+        embolden,
+        None,
     );
+    draw_glyphs_styled(
+        scene,
+        glyph_run,
+        opaque,
+        transform,
+        glyph_xform,
+        embolden,
+        Some(&stroke),
+    );
+    if grouped {
+        scene.pop_layer();
+    }
+}
+
+/// Fill the run's glyphs, or stroke them when `stroke` is given.
+fn draw_glyphs_styled(
+    scene: &mut impl PaintScene,
+    glyph_run: &GlyphRun<'_, TextBrush>,
+    color: Color,
+    transform: Affine,
+    glyph_xform: Option<Affine>,
+    embolden: kurbo::Vec2,
+    stroke: Option<&kurbo::Stroke>,
+) {
+    let run = glyph_run.run();
+    let normalized_coords: &[i16] = bytemuck::cast_slice(run.normalized_coords());
+    let paint = anyrender::Paint::from(color);
+    let glyphs = glyph_run.positioned_glyphs().map(|glyph| anyrender::Glyph {
+        id: glyph.id as _,
+        x: glyph.x,
+        y: glyph.y,
+    });
+    macro_rules! draw {
+        ($style:expr) => {
+            scene.draw_glyphs(
+                run.font(),
+                run.font_size(),
+                !FONT_EMBOLDEN_ENABLED,
+                normalized_coords,
+                embolden,
+                $style,
+                &paint,
+                1.0,
+                transform,
+                glyph_xform,
+                glyphs,
+                AntiAliasing::Enabled,
+            )
+        };
+    }
+    match stroke {
+        Some(stroke) => draw!(stroke),
+        None => draw!(Fill::NonZero),
+    }
 }
 
 /// The layout-space box covered by a glyph run: its advance horizontally and the font's
@@ -691,20 +783,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn faux_bold_follows_absorbed_uniform_scale_when_hinted() {
-        // #342: 260px bold text inside `transform: scale(0.05)` is drawn ~13px tall;
-        // the expansion must be 0.02 em of that, not of 260px.
-        let amount = faux_bold_amount(260.0, Affine::scale(0.05), true);
-        assert!((amount - 0.26).abs() < 1e-9, "{amount}");
-        assert_eq!(faux_bold_amount(16.0, Affine::translate((5.0, 7.0)), true), 0.32);
+    fn fake_bold_stroke_follows_skia_interpolation() {
+        // Skia: text size / 24 at or below 9px, / 32 at or above 36px.
+        assert_eq!(fake_bold_stroke_width(9.0, Affine::IDENTITY), 9.0 / 24.0);
+        assert_eq!(fake_bold_stroke_width(6.0, Affine::IDENTITY), 6.0 / 24.0);
+        assert_eq!(fake_bold_stroke_width(36.0, Affine::IDENTITY), 36.0 / 32.0);
+        assert_eq!(fake_bold_stroke_width(72.0, Affine::IDENTITY), 72.0 / 32.0);
+        let mid = fake_bold_stroke_width(22.5, Affine::IDENTITY);
+        assert!(
+            (mid - 22.5 * (1.0 / 24.0 + 1.0 / 32.0) / 2.0).abs() < 1e-12,
+            "{mid}"
+        );
+        // Translation does not change the device size.
+        assert_eq!(
+            fake_bold_stroke_width(16.0, Affine::translate((5.0, 7.0))),
+            fake_bold_stroke_width(16.0, Affine::IDENTITY)
+        );
     }
 
     #[test]
-    fn faux_bold_stays_in_user_units_when_not_absorbed() {
-        // Non-uniform scale / rotation / unhinted runs are drawn via the full
-        // transform, which already scales the expansion.
-        assert_eq!(faux_bold_amount(260.0, Affine::scale_non_uniform(0.05, 0.1), true), 5.2);
-        assert_eq!(faux_bold_amount(260.0, Affine::rotate(0.3).then_scale(0.05), true), 5.2);
-        assert_eq!(faux_bold_amount(260.0, Affine::scale(0.05), false), 5.2);
+    fn fake_bold_stroke_is_keyed_on_device_size_but_sized_in_user_units() {
+        // 18px on a 2x display: the factor of a 36px text size, the width in 18px units.
+        assert_eq!(
+            fake_bold_stroke_width(18.0, Affine::scale(2.0)),
+            18.0 / 32.0
+        );
+        // #342: 260px inside `transform: scale(0.05)` is 13px on screen; the width stays in
+        // the run's units (glifo scales it with the absorbed transform).
+        let width = fake_bold_stroke_width(260.0, Affine::scale(0.05));
+        let ratio = 1.0 / 24.0 + (1.0 / 32.0 - 1.0 / 24.0) * (13.0 - 9.0) / 27.0;
+        assert!((width - 260.0 * ratio).abs() < 1e-9, "{width}");
     }
 }
