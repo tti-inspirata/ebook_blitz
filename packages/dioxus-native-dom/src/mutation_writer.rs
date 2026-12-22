@@ -2,7 +2,7 @@
 use crate::{
     NodeId, mutation_buffer::MutationBuffer, qual_name, trace, write_once_attr::WriteOnceAttr,
 };
-use blitz_dom::{BaseDocument, Document, DocumentMutator, Widget};
+use blitz_dom::{BaseDocument, Document, DocumentMutator, Namespace, Widget, ns};
 use blitz_traits::events::DomEventKind;
 use dioxus_vdom::{BorrowedAttributeValue, ElementId, WriteMutations};
 use std::str::FromStr as _;
@@ -234,13 +234,15 @@ impl<R: RealDom> WriteMutations for StackWriter<'_, R> {
     }
 }
 
+const EVENT_KIND_COUNT: usize = DomEventKind::COUNT;
+
 /// The state of the Dioxus integration with the RealDom
 #[derive(Debug)]
 pub struct DioxusState {
     /// Stack machine state for applying dioxus mutations
     stack: StackState<NodeId>,
     /// Count of each handler type (indexed by `DomEventKind` discriminant)
-    pub(crate) event_handler_counts: [u32; 64],
+    pub(crate) event_handler_counts: [u32; EVENT_KIND_COUNT],
     /// Mounted events queued as elements are mounted
     pub(crate) queued_mounted_events: Vec<ElementId>,
     /// Mutations written by the VirtualDom which have not yet been applied to the document
@@ -252,7 +254,7 @@ impl DioxusState {
     pub fn create(root_id: NodeId) -> Self {
         Self {
             stack: StackState::new(root_id),
-            event_handler_counts: [0; 64],
+            event_handler_counts: [0; EVENT_KIND_COUNT],
             queued_mounted_events: Vec::new(),
             buffered_mutations: MutationBuffer::default(),
         }
@@ -300,7 +302,7 @@ pub(crate) struct BlitzBackend<'a> {
     /// The realdom mutation handle associated with this writer
     docm: DocumentMutator<'a>,
     /// Count of each handler type, kept so event dispatch can skip unused kinds
-    event_handler_counts: &'a mut [u32; 64],
+    event_handler_counts: &'a mut [u32; EVENT_KIND_COUNT],
     /// Mounted events queued as elements are mounted
     queued_mounted_events: &'a mut Vec<ElementId>,
 }
@@ -310,7 +312,10 @@ impl RealDom for BlitzBackend<'_> {
 
     fn create_element(&mut self, tag: &str, ns: Option<&str>) -> NodeId {
         trace!("create_element tag:{tag} ns:{ns:?}");
-        self.docm.create_element(qual_name(tag, ns), Vec::new())
+        self.docm.create_element(
+            qual_name(tag, ns.map(Namespace::from).unwrap_or(ns!(html))),
+            Vec::new(),
+        )
     }
 
     fn create_text(&mut self, value: &str) -> NodeId {
@@ -510,7 +515,7 @@ fn set_attribute_inner(
         return;
     }
 
-    let name = qual_name(local_name, Some(ns.unwrap_or("")));
+    let name = qual_name(local_name, ns.map(Namespace::from).unwrap_or(ns!()));
 
     // FIXME: more principled handling of special case attributes
     match value {
@@ -654,7 +659,7 @@ mod tests {
         let vdom = VirtualDom::new(app).with_root_context(Rc::clone(&on));
         let mut doc = DioxusDocument::new(vdom, DocumentConfig::default());
         doc.initial_build();
-        doc.inner.borrow_mut().resolve(0.0);
+        doc.inner.borrow_mut().resolve_at_frame_time();
 
         for value in [true, false, true, false] {
             on.set(value);

@@ -12,29 +12,35 @@ use std::cell::Ref;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 use style::Atom;
-use style::values::computed::CSSPixelLength;
 use style::values::computed::length_percentage::CalcLengthPercentage;
+use style::values::computed::{CSSPixelLength, ColumnSpan};
+use style::values::generics::column::ColumnCount;
+use style::values::generics::length::{
+    LengthPercentageOrAuto as StyloLengthPercentageOrAuto, LengthPercentageOrNormal,
+};
 use stylo_taffy::CopyStyleGetters;
 use stylo_taffy::TaffyStyloStyle;
 use taffy::{
     AxisStaticEdge, AxisStaticPosition, BlockContext, CalcHandle, CoreStyle as _,
     DetailedLayoutInfo, FlexDirection, LayoutContainingBlock, LayoutPartialTree, MaybeMath as _,
     NodeId, OofCandidate, ResolveOrZero, RoundTree, RunMode, TraversePartialTree, TraverseTree,
-    compute_block_layout, compute_cached_layout, compute_flexbox_layout, compute_grid_layout,
-    compute_leaf_layout, compute_oof_layout, prelude::*,
+    compute_block_layout, compute_cached_layout, compute_flexbox_layout, compute_grid_lanes_layout,
+    compute_grid_layout, compute_leaf_layout, compute_oof_layout, prelude::*,
 };
 
 pub(crate) mod construct;
 pub(crate) mod damage;
 pub(crate) mod inline;
 pub(crate) mod list;
+pub(crate) mod multicol;
 pub(crate) mod paint_tree;
 pub(crate) mod replaced;
+pub(crate) mod round;
 pub(crate) mod table;
-pub(crate) mod text_transform;
 #[cfg(feature = "writing-mode")]
 pub(crate) mod writing_mode;
 
+use self::multicol::{LayoutMulticolContainer, MulticolContainerStyle, compute_multicol_layout};
 use self::replaced::{
     IntrinsicSizes, ReplacedContext, compute_replaced_layout, is_replaced_element,
 };
@@ -354,14 +360,13 @@ impl LayoutPassState<'_> {
                         };
                         let content_width = (output.size.width - pb.horizontal_axis_sum()).max(0.0);
                         let doc = &mut *self.doc;
-                        let scale = doc.viewport.scale();
                         let node = &mut doc.nodes[dom_node_id(node_id)];
                         if let Some(input) = node
                             .data
                             .downcast_element_mut()
                             .and_then(|el| el.text_input_data_mut())
                         {
-                            input.editor.set_width(Some(content_width * scale));
+                            input.set_wrap_width(Some(content_width));
                             input.editor.refresh_layout(
                                 &mut doc.font_ctx.lock().unwrap(),
                                 &mut doc.layout_ctx,
@@ -400,7 +405,10 @@ impl LayoutPassState<'_> {
                                 },
                             );
                         }
-                        None | Some("text" | "password" | "email" | "tel" | "url" | "search") => {
+                        None
+                        | Some(
+                            "text" | "password" | "email" | "number" | "tel" | "url" | "search",
+                        ) => {
                             return compute_leaf_layout(
                                 inputs,
                                 &node.layout_style(),
@@ -632,8 +640,15 @@ impl LayoutPassState<'_> {
 
                 // The default CSS file will set
                 match node.taffy_display() {
-                    Display::Block => compute_block_layout(self, node_id, inputs, block_ctx),
-                    Display::FlowRoot => compute_block_layout(self, node_id, inputs, None),
+                    display @ (Display::Block | Display::FlowRoot) => {
+                        if self.is_multicol_container(node_id) {
+                            compute_multicol_layout(self, node_id, inputs)
+                        } else {
+                            // A flow-root does not participate in its parent's block context
+                            let block_ctx = block_ctx.filter(|_| display == Display::Block);
+                            compute_block_layout(self, node_id, inputs, block_ctx)
+                        }
+                    }
                     Display::Flex => {
                         #[cfg(feature = "writing-mode")]
                         {
@@ -642,6 +657,7 @@ impl LayoutPassState<'_> {
                         compute_flexbox_layout(self, node_id, inputs)
                     }
                     Display::Grid => compute_grid_layout(self, node_id, inputs),
+                    Display::GridLanes => compute_grid_lanes_layout(self, node_id, inputs),
                     Display::None => taffy::LayoutOutput::HIDDEN,
                 }
             }
@@ -828,6 +844,67 @@ impl taffy::LayoutBlockContainer for LayoutPassState<'_> {
     }
 }
 
+impl MulticolContainerStyle for TaffyStyloStyle<ComputedStyleRef<'_>> {
+    fn column_count(&self) -> Option<u16> {
+        match self.style.get_column().column_count {
+            ColumnCount::Integer(count) => Some(count.0.clamp(1, u16::MAX as i32) as u16),
+            ColumnCount::Auto => None,
+        }
+    }
+
+    fn column_width(&self) -> Option<f32> {
+        match self.style.get_column().column_width {
+            StyloLengthPercentageOrAuto::LengthPercentage(width) => Some(width.0.px()),
+            StyloLengthPercentageOrAuto::Auto => None,
+        }
+    }
+
+    fn column_gap(&self) -> taffy::LengthPercentage {
+        match &self.style.get_position().column_gap {
+            LengthPercentageOrNormal::LengthPercentage(gap) => {
+                stylo_taffy::convert::length_percentage(&gap.0)
+            }
+            // The used value of `column-gap: normal` is `1em` in multi-column layout
+            LengthPercentageOrNormal::Normal => taffy::LengthPercentage::length(
+                self.style.get_font().font_size.computed_size().px(),
+            ),
+        }
+    }
+}
+
+impl LayoutMulticolContainer for LayoutPassState<'_> {
+    type MulticolContainerStyle<'a>
+        = TaffyStyloStyle<ComputedStyleRef<'a>>
+    where
+        Self: 'a;
+
+    fn get_multicol_container_style(&self, node_id: NodeId) -> Self::MulticolContainerStyle<'_> {
+        self.get_core_container_style(node_id)
+    }
+
+    fn get_unrounded_layout(&self, node_id: NodeId) -> Layout {
+        *self.node_from_id(node_id).unrounded_layout()
+    }
+}
+
+impl LayoutPassState<'_> {
+    /// Whether a block container is laid out as a multi-column container. Containers with a
+    /// `column-span: all` child are not, as spanners are not supported: laying them out as a
+    /// single column keeps the spanner at its full width.
+    fn is_multicol_container(&self, node_id: NodeId) -> bool {
+        let node = self.node_from_id(node_id);
+        let is_multicol = node
+            .primary_styles()
+            .is_some_and(|styles| styles.get_column().is_multicol());
+        is_multicol
+            && !node.layout_children.borrow().iter().flatten().any(|id| {
+                self.nodes[*id]
+                    .primary_styles()
+                    .is_some_and(|styles| styles.get_column().column_span == ColumnSpan::All)
+            })
+    }
+}
+
 impl taffy::LayoutFlexboxContainer for LayoutPassState<'_> {
     type FlexboxContainerStyle<'a>
         = TaffyStyloStyle<ComputedStyleRef<'a>>
@@ -875,6 +952,18 @@ impl taffy::LayoutGridContainer for LayoutPassState<'_> {
         let node = self.node_from_id_mut(node_id);
         if let Some(element) = node.element_data_mut() {
             element.detailed_layout_info = DetailedLayoutInfo::Grid(Box::new(detailed_grid_info));
+        }
+    }
+
+    fn set_detailed_grid_lanes_info(
+        &mut self,
+        node_id: NodeId,
+        detailed_grid_lanes_info: taffy::DetailedGridLanesInfo<Atom>,
+    ) {
+        let node = self.node_from_id_mut(node_id);
+        if let Some(element) = node.element_data_mut() {
+            element.detailed_layout_info =
+                DetailedLayoutInfo::GridLanes(Box::new(detailed_grid_lanes_info));
         }
     }
 }
@@ -965,6 +1054,7 @@ impl PrintTree for TaffyDebugTree<'_> {
                         FlexDirection::Column | FlexDirection::ColumnReverse => "FLEX COL",
                     },
                     Display::Grid => "GRID",
+                    Display::GridLanes => "GRID LANES",
                     Display::Block => "BLOCK",
                     Display::FlowRoot => "FLOW ROOT",
                     Display::None => "NONE",

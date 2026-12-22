@@ -67,7 +67,7 @@ fn collapsed_border_ignores_a_borderless_first_cell() {
             ..Default::default()
         },
     );
-    doc.resolve(0.0);
+    doc.resolve_at_time_origin();
 
     let borders = collapsed_borders(&doc, "none-first");
     assert_eq!((borders.n_rows, borders.n_cols), (2, 2));
@@ -111,7 +111,7 @@ fn hidden_beats_every_other_border() {
             ..Default::default()
         },
     );
-    doc.resolve(0.0);
+    doc.resolve_at_time_origin();
 
     let borders = collapsed_borders(&doc, "t");
     // 右格的 border-left:hidden 一票否决,尽管左格那边是 5pt 实线。
@@ -147,7 +147,7 @@ fn spanned_cells_have_no_line_running_through_them() {
             ..Default::default()
         },
     );
-    doc.resolve(0.0);
+    doc.resolve_at_time_origin();
 
     let borders = collapsed_borders(&doc, "t");
     assert_eq!((borders.n_rows, borders.n_cols), (2, 2));
@@ -198,7 +198,7 @@ fn rowspan_is_clamped_to_its_row_group() {
             ..Default::default()
         },
     );
-    doc.resolve(0.0);
+    doc.resolve_at_time_origin();
 
     let borders = collapsed_borders(&doc, "t");
     assert_eq!((borders.n_rows, borders.n_cols), (3, 2));
