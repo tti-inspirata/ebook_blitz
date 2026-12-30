@@ -14,7 +14,7 @@ use super::kurbo_css::CssBox;
 use crate::blend::convert_blend_mode;
 use crate::color::{Color, ToColorColor};
 use crate::debug_overlay::render_debug_overlay;
-use crate::filters::convert_filters;
+use crate::filters::{convert_blend_filters, convert_filters};
 use crate::kurbo_css::NonUniformRoundedRectRadii;
 use crate::layers::LayerManager;
 use crate::sizing::compute_object_fit;
@@ -683,7 +683,12 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                 let unscrolled_transform = cx.transform;
 
                 let border_box = cx.frame.border_box_path().bounding_box();
-                let filter = convert_filters(&effects.filter.0, border_box).map(Arc::new);
+                let blend_filters = convert_blend_filters(&effects.filter.0);
+                let filter = if blend_filters.is_some() {
+                    None
+                } else {
+                    convert_filters(&effects.filter.0, border_box).map(Arc::new)
+                };
                 let backdrop_filter =
                     convert_filters(&effects.backdrop_filter.0, border_box).map(Arc::new);
 
@@ -724,6 +729,18 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                     filter,
                     backdrop_filter,
                     |scene| {
+                        // Isolated so that blend filters only see the element's own rendering.
+                        let blend_filter_layer_pushed = self.layer_manager.maybe_push_layer(
+                            scene,
+                            blend_filters.is_some(),
+                            BlendMode::default(),
+                            ALMOST_OPAQUE,
+                            unscrolled_transform,
+                            &effect_layer_clip,
+                            None,
+                            None,
+                        );
+
                         if paints_own_box {
                             cx.draw_background(scene);
                             cx.draw_inset_box_shadow(scene);
@@ -780,6 +797,39 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                             cx.transform = unscrolled_transform;
                             cx.draw_scrollbars(scene);
                         }
+
+                        // Without the isolated layer (layer limit reached) the blends would
+                        // hit the page behind the element, so skip them.
+                        if blend_filter_layer_pushed {
+                            // The isolated layer clips the edges; don't anti-alias them again.
+                            let blend_rect = effect_layer_clip.inflate(1.0, 1.0);
+                            for filter in blend_filters.iter().flatten() {
+                                // Never fill without the blend: it would hide the element.
+                                let blend_pushed = self.layer_manager.maybe_push_layer(
+                                    scene,
+                                    true,
+                                    filter.blend,
+                                    1.0,
+                                    unscrolled_transform,
+                                    &blend_rect,
+                                    None,
+                                    None,
+                                );
+                                if blend_pushed {
+                                    scene.fill(
+                                        Fill::NonZero,
+                                        unscrolled_transform,
+                                        filter.color,
+                                        None,
+                                        &blend_rect,
+                                        AntiAliasing::Enabled,
+                                    );
+                                }
+                                self.layer_manager.maybe_pop_layer(scene, blend_pushed);
+                            }
+                        }
+                        self.layer_manager
+                            .maybe_pop_layer(scene, blend_filter_layer_pushed);
                     },
                 );
 

@@ -22,6 +22,7 @@ mod button_cursor;
 mod checked_attribute;
 mod clipboard;
 mod collapsed_table_border;
+mod color_filter_blend;
 mod comment_layout;
 mod composition_events;
 mod custom_widget_layout;
