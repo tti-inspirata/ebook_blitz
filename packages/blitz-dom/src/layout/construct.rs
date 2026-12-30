@@ -1,5 +1,6 @@
 use blitz_traits::node_id::NodeId;
 use core::str;
+use std::ops::{ControlFlow, Range};
 use std::sync::Arc;
 use stylo_taffy::CopyStyleGetters;
 
@@ -8,6 +9,8 @@ use parley::StyleProperty;
 use style::{
     computed_values::position::T as PositionProperty,
     data::ElementData as StyloElementData,
+    properties::ComputedValues,
+    servo_arc::Arc as ServoArc,
     shared_lock::StylesheetGuards,
     values::{
         computed::{Content, ContentItem, Display, Float},
@@ -693,7 +696,47 @@ fn pe_content_text(style: &style::properties::ComputedValues) -> Option<String> 
     }
 }
 
+/// Creates the box of a pseudo-element of `node_id`, holding `text`.
+fn create_pseudo_element(
+    doc: &mut BaseDocument,
+    node_id: NodeId,
+    style: &ServoArc<ComputedValues>,
+    text: Option<&str>,
+) -> NodeId {
+    let new_node_id = doc.create_node(NodeData::AnonymousBlock(Box::new(ElementData::new(
+        DUMMY_NAME,
+        Vec::new(),
+    ))));
+    doc.nodes[new_node_id].parent = Some(node_id);
+    doc.nodes[new_node_id].layout_parent.set(Some(node_id));
+    if doc.nodes[node_id].flags.contains(NodeFlags::IS_IN_DOCUMENT) {
+        doc.nodes[new_node_id]
+            .flags
+            .insert(NodeFlags::IS_IN_DOCUMENT);
+    }
+
+    if let Some(text) = text {
+        let text_node_id = doc.create_text_node(text);
+        doc.nodes[text_node_id].parent = Some(new_node_id);
+        doc.nodes[new_node_id].children.push(text_node_id);
+    }
+
+    doc.nodes[new_node_id].record_out_of_flow(style);
+    let mut element_data = StyloElementData::default();
+    element_data.styles.primary = Some(style.clone());
+    element_data.set_restyled();
+    element_data.damage = ALL_DAMAGE;
+    *doc.nodes[new_node_id]
+        .stylo_element_data_mut()
+        .ensure_init_mut() = element_data;
+
+    new_node_id
+}
+
 fn flush_pseudo_elements(doc: &mut BaseDocument, node_id: NodeId) {
+    // Recreated by `create_first_letter` if the node is (still) an inline root
+    remove_first_letter(doc, node_id);
+
     let (before_style, after_style, before_node_id, after_node_id) = {
         let node = &doc.nodes[node_id];
 
@@ -728,31 +771,8 @@ fn flush_pseudo_elements(doc: &mut BaseDocument, node_id: NodeId) {
 
         // Create pseudo element if it should exist but doesn't
         if let (None, Some(pe_style)) = (pe_node_id, &pe_style) {
-            let new_node_id = doc.create_node(NodeData::AnonymousBlock(Box::new(
-                ElementData::new(DUMMY_NAME, Vec::new()),
-            )));
-            doc.nodes[new_node_id].parent = Some(node_id);
-            doc.nodes[new_node_id].layout_parent.set(Some(node_id));
-            if doc.nodes[node_id].flags.contains(NodeFlags::IS_IN_DOCUMENT) {
-                doc.nodes[new_node_id]
-                    .flags
-                    .insert(NodeFlags::IS_IN_DOCUMENT);
-            }
-
-            if let Some(text) = pe_content_text(pe_style) {
-                let text_node_id = doc.create_text_node(&text);
-                doc.nodes[text_node_id].parent = Some(new_node_id);
-                doc.nodes[new_node_id].children.push(text_node_id);
-            }
-
-            doc.nodes[new_node_id].record_out_of_flow(pe_style);
-            let mut element_data = StyloElementData::default();
-            element_data.styles.primary = Some(pe_style.clone());
-            element_data.set_restyled();
-            element_data.damage = ALL_DAMAGE;
-            *doc.nodes[new_node_id]
-                .stylo_element_data_mut()
-                .ensure_init_mut() = element_data;
+            let text = pe_content_text(pe_style);
+            let new_node_id = create_pseudo_element(doc, node_id, pe_style, text.as_deref());
 
             let node = &mut doc.nodes[node_id];
             node.set_pe_by_index(idx, Some(new_node_id));
@@ -815,6 +835,100 @@ fn flush_pseudo_elements(doc: &mut BaseDocument, node_id: NodeId) {
             }
         }
     }
+}
+
+/// The first letter of an inline formatting context, which its root's `::first-letter` box takes
+/// out of the text.
+#[derive(Clone)]
+pub(crate) struct FirstLetter {
+    /// The text node holding the letter.
+    pub(crate) text_node_id: NodeId,
+    /// The byte range of the letter in the text node. The text before it is white space.
+    pub(crate) range: Range<usize>,
+}
+
+/// Finds the first letter of the inline formatting context of `root_id`. Floats and absolutely
+/// positioned boxes before it are skipped, but there is none if other content (e.g. an image or
+/// a line break) comes first.
+pub(crate) fn find_first_letter(nodes: &crate::NodeTree, root_id: NodeId) -> Option<FirstLetter> {
+    /// `Break` once the search is over, with the letter if there is one.
+    fn visit(nodes: &crate::NodeTree, node_id: NodeId) -> ControlFlow<Option<FirstLetter>> {
+        let node = &nodes[node_id];
+        let element = match &node.data {
+            NodeData::Text(data) => {
+                return match parley_web::first_letter_range(&data.content) {
+                    Some(range) => ControlFlow::Break(Some(FirstLetter {
+                        text_node_id: node_id,
+                        range,
+                    })),
+                    None if node.is_whitespace_node() => ControlFlow::Continue(()),
+                    None => ControlFlow::Break(None),
+                };
+            }
+            NodeData::Element(element) | NodeData::AnonymousBlock(element) => element,
+            _ => return ControlFlow::Continue(()),
+        };
+        if node.primary_styles().is_some_and(|style| {
+            style.clone_float().is_floating() || style.clone_position().is_absolutely_positioned()
+        }) {
+            return ControlFlow::Continue(());
+        }
+        let display = node.display_style().unwrap_or(Display::inline());
+        let tag_name = &element.name.local;
+        match (display.outside(), display.inside()) {
+            (DisplayOutside::None, DisplayInside::None) => ControlFlow::Continue(()),
+            (DisplayOutside::None, DisplayInside::Contents) => visit_children(nodes, node),
+            (DisplayOutside::Inline, DisplayInside::Flow)
+                if !is_inline_box_element(tag_name) && *tag_name != local_name!("br") =>
+            {
+                visit_children(nodes, node)
+            }
+            _ => ControlFlow::Break(None),
+        }
+    }
+
+    fn visit_children(nodes: &crate::NodeTree, node: &Node) -> ControlFlow<Option<FirstLetter>> {
+        let children = node.children.iter().copied();
+        node.before()
+            .into_iter()
+            .chain(children)
+            .chain(node.after())
+            .try_for_each(|child_id| visit(nodes, child_id))
+    }
+
+    visit_children(nodes, &nodes[root_id]).break_value()?
+}
+
+fn remove_first_letter(doc: &mut BaseDocument, node_id: NodeId) {
+    if let Some(first_letter_id) = doc.nodes[node_id].first_letter() {
+        doc.remove_and_drop_pe(first_letter_id);
+        let node = &mut doc.nodes[node_id];
+        node.set_pe_by_index(3, None);
+        // An element that turned inline does not collect its layout children again
+        if let Some(layout_children) = node.layout_children.get_mut() {
+            layout_children.retain(|id| *id != first_letter_id);
+        }
+    }
+}
+
+/// Creates the `::first-letter` box of the inline root `node_id`, if it has a style for one and
+/// text to take the letter from. Inline layout leaves the letter out of the text it comes from.
+fn create_first_letter(doc: &mut BaseDocument, node_id: NodeId) {
+    let Some(style) = doc.nodes[node_id]
+        .try_stylo_element_data()
+        .and_then(|s| s.get())
+        .and_then(|data| data.styles.pseudos.as_array()[3].clone())
+    else {
+        return;
+    };
+    let Some(letter) = find_first_letter(&doc.nodes, node_id) else {
+        return;
+    };
+    let text =
+        doc.nodes[letter.text_node_id].text_data().unwrap().content[letter.range].to_string();
+    let first_letter_id = create_pseudo_element(doc, node_id, &style, Some(&text));
+    doc.nodes[node_id].set_pe_by_index(3, Some(first_letter_id));
+    doc.pending_style_image_nodes.push(first_letter_id);
 }
 
 /// Whether the `display: contents` node `node_id` holds in-flow inline content and nothing
@@ -1008,6 +1122,7 @@ pub(crate) fn find_inline_layout_embedded_boxes(
     layout_children: &mut ThinVec<NodeId>,
 ) {
     flush_inline_pseudos_recursive(doc, inline_context_root_node_id);
+    create_first_letter(doc, inline_context_root_node_id);
 
     iter_children_and_pseudos!(doc.nodes[inline_context_root_node_id], |child_id| {
         find_inline_layout_embedded_boxes_recursive(

@@ -121,6 +121,20 @@ struct PendingFloat {
 #[cfg(feature = "floats")]
 const FIT_TOLERANCE: f32 = 0.001;
 
+/// The slot for a line starting at `min_y`. A float ending where the line starts isn't beside it,
+/// but converting to and from the block context's f32 coordinates can put its bottom slightly lower
+/// or the slot slightly higher, as with a drop cap exactly as tall as the lines beside it. Browsers
+/// position boxes in units of 1/64px, so ignore less than that and keep the line at `min_y`.
+#[cfg(feature = "floats")]
+fn next_line_slot(block_ctx: &BlockContext, min_y: f32) -> ContentSlot {
+    const TOLERANCE: f32 = 1.0 / 64.0;
+    let mut slot = block_ctx.find_content_slot(min_y + TOLERANCE, 0.0, Clear::None, None);
+    if slot.y <= min_y + TOLERANCE {
+        slot.y = min_y;
+    }
+    slot
+}
+
 /// Lay out the next line into `slot` (content-box relative, in CSS px)
 #[cfg(feature = "floats")]
 fn set_line_slot(state: &mut BreakerState, slot: &ContentSlot, scale: f32, slack: f32) {
@@ -934,8 +948,7 @@ impl LayoutPassState<'_> {
 
                         if has_active_floats {
                             let min_y = state.line_y() / scale as f64;
-                            line_slot =
-                                block_ctx.find_content_slot(min_y as f32, 0.0, Clear::None, None);
+                            line_slot = next_line_slot(&block_ctx, min_y as f32);
                             has_active_floats = line_slot.segment_id.is_some();
                             set_line_slot(state, &line_slot, scale, slack);
                         } else {
@@ -1005,8 +1018,7 @@ impl LayoutPassState<'_> {
                             );
 
                             let min_y = state.line_y() / scale as f64;
-                            line_slot =
-                                block_ctx.find_content_slot(min_y as f32, 0.0, Clear::None, None);
+                            line_slot = next_line_slot(&block_ctx, min_y as f32);
                             has_active_floats = line_slot.segment_id.is_some();
                             set_line_slot(state, &line_slot, scale, slack);
 

@@ -309,7 +309,8 @@ fn sync_pseudo_element_styles(
 ) {
     let before_node_id = el.before();
     let after_node_id = el.after();
-    if before_node_id.is_none() && after_node_id.is_none() {
+    let first_letter_node_id = el.first_letter();
+    if before_node_id.is_none() && after_node_id.is_none() && first_letter_node_id.is_none() {
         return;
     }
 
@@ -317,11 +318,16 @@ fn sync_pseudo_element_styles(
     let pseudos = data.styles.pseudos.as_array();
     let before_style = pseudos[1].clone();
     let after_style = pseudos[0].clone();
+    let first_letter_style = pseudos[3].clone();
 
     // Creation and removal of pseudo-elements is handled during box construction
     // (Stylo generates construction damage for those cases), so only the case
     // where the pseudo-element both was and remains present is handled here.
-    for (pe_node_id, pe_style) in [(before_node_id, before_style), (after_node_id, after_style)] {
+    for (pe_node_id, pe_style) in [
+        (before_node_id, before_style),
+        (after_node_id, after_style),
+        (first_letter_node_id, first_letter_style),
+    ] {
         let (Some(pe_node_id), Some(pe_style)) = (pe_node_id, pe_style) else {
             continue;
         };

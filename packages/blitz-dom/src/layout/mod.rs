@@ -184,6 +184,7 @@ impl BaseDocument {
                 .children
                 .iter()
                 .copied()
+                .chain(node.first_letter())
                 .chain(node.before())
                 .chain(node.after())
             {

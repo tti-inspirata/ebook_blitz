@@ -83,6 +83,9 @@ impl BaseDocument {
         for child in children.iter() {
             damage_from_children |= self.propagate_damage_flags(*child);
         }
+        if let Some(first_letter_id) = self.nodes[node_id].first_letter() {
+            damage_from_children |= self.propagate_damage_flags(first_letter_id);
+        }
         if let Some(before_id) = self.nodes[node_id].before() {
             damage_from_children |= self.propagate_damage_flags(before_id);
         }
@@ -308,7 +311,7 @@ impl BaseDocument {
         }
         let anonymous_blocks = std::mem::take(&mut node.anonymous_blocks);
         let children = std::mem::take(&mut node.children);
-        let (before, after) = (node.before(), node.after());
+        let pseudos = [node.first_letter(), node.before(), node.after()];
 
         for anon_id in anonymous_blocks.iter() {
             self.clear_damage_and_dirty_flags(*anon_id);
@@ -318,11 +321,8 @@ impl BaseDocument {
                 self.clear_damage_and_dirty_flags(*child);
             }
         }
-        if let Some(before_id) = before {
-            self.clear_damage_and_dirty_flags(before_id);
-        }
-        if let Some(after_id) = after {
-            self.clear_damage_and_dirty_flags(after_id);
+        for pseudo_id in pseudos.into_iter().flatten() {
+            self.clear_damage_and_dirty_flags(pseudo_id);
         }
 
         let node = &mut self.nodes[node_id];

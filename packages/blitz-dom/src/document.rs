@@ -1448,6 +1448,9 @@ impl BaseDocument {
         let mut node = self.remove_node_from_tree(node_id);
         if let Some(node) = &mut node {
             on_drop(node_id);
+            if let Some(first_letter) = node.first_letter() {
+                self.drop_node_ignoring_parent_with(first_letter, on_drop);
+            }
             if let Some(before) = node.before() {
                 self.drop_node_ignoring_parent_with(before, on_drop);
             }

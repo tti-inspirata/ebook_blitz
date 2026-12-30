@@ -8,11 +8,15 @@ macro_rules! iter_children_and_pseudos {
         // Load node
         let node = &mut $node_expr;
 
-        // Copy before, after, and take children
+        // Copy first_letter, before, after, and take children
+        let first_letter = node.first_letter();
         let before = node.before();
         let after = node.after();
         let children = core::mem::take(&mut node.children);
 
+        if let Some(first_letter) = first_letter {
+            $cb(first_letter)
+        }
         if let Some(before) = before {
             $cb(before)
         }
@@ -341,6 +345,12 @@ impl BaseDocument {
             return Ordering::Less;
         }
         if parent.after() == Some(divergent_a) || parent.before() == Some(divergent_b) {
+            return Ordering::Greater;
+        }
+        if parent.first_letter() == Some(divergent_a) {
+            return Ordering::Less;
+        }
+        if parent.first_letter() == Some(divergent_b) {
             return Ordering::Greater;
         }
 

@@ -444,6 +444,18 @@ impl Node {
     pub fn after(&self) -> Option<NodeId> {
         self.element_data().and_then(|data| data.after)
     }
+
+    #[inline]
+    pub fn first_letter(&self) -> Option<NodeId> {
+        self.element_data().and_then(|data| data.first_letter)
+    }
+
+    /// The text node that the `::first-letter` box of this inline root takes its letter from.
+    pub fn first_letter_text_node(&self) -> Option<NodeId> {
+        self.first_letter()?;
+        crate::layout::construct::find_first_letter(self.tree(), self.id)
+            .map(|letter| letter.text_node_id)
+    }
 }
 
 impl Node {
@@ -513,6 +525,7 @@ impl Node {
         match index {
             0 => self.after(),
             1 => self.before(),
+            3 => self.first_letter(),
             _ => panic!("Invalid pseudo element index"),
         }
     }
@@ -524,6 +537,7 @@ impl Node {
         match index {
             0 => data.after = value,
             1 => data.before = value,
+            3 => data.first_letter = value,
             _ => panic!("Invalid pseudo element index"),
         }
     }

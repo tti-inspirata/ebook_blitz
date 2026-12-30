@@ -2470,6 +2470,7 @@ mod test {
             stack.extend(node.after().map(|id| (id, "::after")));
             stack.extend(node.children.iter().rev().map(|id| (*id, "")));
             stack.extend(node.before().map(|id| (id, "::before")));
+            stack.extend(node.first_letter().map(|id| (id, "::first-letter")));
         }
         out
     }

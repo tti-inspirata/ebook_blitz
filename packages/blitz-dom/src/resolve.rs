@@ -257,7 +257,11 @@ impl BaseDocument {
             overflow = overflow.union(child_rect_in_self);
         }
         *self.nodes[node_id].hoisted_children.borrow_mut() = hoisted_children;
-        for pseudo in [self.nodes[node_id].before(), self.nodes[node_id].after()] {
+        for pseudo in [
+            self.nodes[node_id].first_letter(),
+            self.nodes[node_id].before(),
+            self.nodes[node_id].after(),
+        ] {
             let Some(pseudo) = pseudo else { continue };
             if self.nodes[pseudo].is_out_of_flow() {
                 continue;

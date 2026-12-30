@@ -12,6 +12,7 @@ use stylo_taffy::CopyStyleGetters;
 
 use crate::{
     NodeData,
+    layout::construct::{FirstLetter, find_first_letter},
     layout::list::BULLET_FONT_FAMILY,
     layout::replaced::is_inline_box_element,
     node::{
@@ -100,7 +101,13 @@ pub(crate) fn build_inline_layout_into(
     let boxes = &mut text_layout.boxes;
     boxes.clear();
 
-    build_inline_children(&mut builder, boxes, nodes, root_node);
+    let first_letter = root_node.first_letter().and_then(|first_letter_id| {
+        find_first_letter(nodes, inline_context_root_node_id)
+            .map(|letter| (first_letter_id, letter))
+    });
+    let first_letter = first_letter.as_ref();
+
+    build_inline_children(&mut builder, boxes, nodes, root_node, first_letter);
 
     let (text, offset_map) = builder.build_into(&mut text_layout.layout);
     text_layout.text = text;
@@ -112,15 +119,16 @@ pub(crate) fn build_inline_layout_into(
         boxes: &mut Vec<InlineLayoutBox>,
         nodes: &crate::NodeTree,
         node: &crate::Node,
+        first_letter: Option<&(NodeId, FirstLetter)>,
     ) {
         if let Some(before_id) = node.before() {
-            build_inline_layout_recursive(builder, boxes, nodes, before_id);
+            build_inline_layout_recursive(builder, boxes, nodes, before_id, first_letter);
         }
         for &child_id in node.children.iter() {
-            build_inline_layout_recursive(builder, boxes, nodes, child_id);
+            build_inline_layout_recursive(builder, boxes, nodes, child_id, first_letter);
         }
         if let Some(after_id) = node.after() {
-            build_inline_layout_recursive(builder, boxes, nodes, after_id);
+            build_inline_layout_recursive(builder, boxes, nodes, after_id, first_letter);
         }
     }
 
@@ -129,6 +137,8 @@ pub(crate) fn build_inline_layout_into(
         boxes: &mut Vec<InlineLayoutBox>,
         nodes: &crate::NodeTree,
         node_id: NodeId,
+        // The `::first-letter` box of the root, and the letter that it takes out of the text
+        first_letter: Option<&(NodeId, FirstLetter)>,
     ) {
         let node = &nodes[node_id];
 
@@ -170,7 +180,7 @@ pub(crate) fn build_inline_layout_into(
                         });
                         builder
                             .push_modified_span(properties.into_iter().flatten(), text_transform);
-                        build_inline_children(builder, boxes, nodes, node);
+                        build_inline_children(builder, boxes, nodes, node, first_letter);
                         builder.pop_span();
                     }
                     (DisplayOutside::Inline, DisplayInside::Flow)
@@ -190,7 +200,7 @@ pub(crate) fn build_inline_layout_into(
                                     ..Default::default()
                                 });
                             builder.push_span(style, text_transform);
-                            build_inline_children(builder, boxes, nodes, node);
+                            build_inline_children(builder, boxes, nodes, node, first_letter);
                             builder.pop_span();
                         }
                     }
@@ -235,7 +245,14 @@ pub(crate) fn build_inline_layout_into(
                     }
                 };
             }
-            NodeData::Text(data) => builder.push_text(node_id.as_u64(), &data.content),
+            NodeData::Text(data) => match first_letter {
+                Some((first_letter_id, letter)) if letter.text_node_id == node_id => {
+                    build_inline_layout_recursive(builder, boxes, nodes, *first_letter_id, None);
+                    // Offsets in this text node are recorded relative to the end of the letter
+                    builder.push_text(node_id.as_u64(), &data.content[letter.range.end..]);
+                }
+                _ => builder.push_text(node_id.as_u64(), &data.content),
+            },
             NodeData::Comment { .. } => {
                 // node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
             }
